@@ -10,8 +10,9 @@ import { detectPlatform } from '../drivers/bootstrap.js';
 import {
   setOrientation as devicectlSetOrientation,
   getOrientation as devicectlGetOrientation,
+  listDisplays,
 } from '../drivers/devicectl.js';
-import { setOrientationViaRelay } from '../drivers/ios-fold.js';
+import { setOrientationViaPicker } from '../drivers/ios-fold.js';
 
 /** Accepted everywhere; other platforms handle these through their driver. */
 const BASIC: Record<string, string> = {
@@ -27,6 +28,11 @@ const IOS_ONLY: Record<string, string> = {
   faceup: 'faceUp',
   facedown: 'faceDown',
 };
+
+async function isFoldable(deviceId: string): Promise<boolean> {
+  const displays = await listDisplays(deviceId).catch(() => []);
+  return displays.filter((d) => d.integrated).length >= 2;
+}
 
 export async function setOrientation(
   orientation: string,
@@ -59,9 +65,11 @@ export async function setOrientation(
     try {
       await devicectlSetOrientation(deviceId, iosValue);
       // Foldables accept the call and ignore it — their pose machine owns
-      // orientation — so confirm, and rotate through the relay if it didn't take.
-      if ((await devicectlGetOrientation(deviceId).catch(() => null)) !== iosValue) {
-        await setOrientationViaRelay(deviceId, iosValue);
+      // orientation — and devicectl's readback on them lags the device, so a
+      // foldable always goes through Device Hub's orientation picker.
+      const took = (await devicectlGetOrientation(deviceId).catch(() => null)) === iosValue;
+      if (!took || (await isFoldable(deviceId))) {
+        await setOrientationViaPicker(deviceId, iosValue);
       }
       printSuccess(`set-orientation ${iosValue} — done`, opts);
       return 0;

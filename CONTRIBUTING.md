@@ -29,6 +29,7 @@ conductor/
 │   ├── ios-inproc/       # Library injected into the app for a second inspection plane
 │   ├── ios-hid/          # Host binary injecting HID below the XCTest layer
 │   ├── ios-capture/      # Host binary capturing the Simulator framebuffer
+│   ├── ios-fold/         # Host binary driving a foldable simulator's hinge
 │   └── studio-ui/        # Design system for Conductor Studio
 ├── apps/
 │   └── studio/           # Conductor Studio — the desktop app

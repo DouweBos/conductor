@@ -56,16 +56,19 @@ Angles are in degrees, 0 (shut) to 180 (flat). `closed`/`book`/`open` map to
 the hinge but may leave the cover display active, because the system decides
 when to swap on its own transition logic.
 
-The first `set-fold` or `get-fold` after a device boots takes a few seconds: it injects a
-controller into the simulator's locationd (restarting it), because Apple ships
-no fold setter in `simctl` or `devicectl`. The current angle is restored
-afterwards, so injecting doesn't change the pose (on Xcode 27.2+, which can't read the
-hinge before injecting, a half-open `book` comes back as `open`). Subsequent calls
-are instant. This is iOS-simulator only.
+`set-fold` sweeps the hinge from its current angle to the target over about
+half a second, like dragging Device Hub's slider, then confirms the device
+received it; expect a few seconds per call. Nothing is injected into the
+simulator. This is iOS-simulator only (Xcode 27.1+).
 
-`set-orientation` works on foldables too, but by the same route: they accept
-`devicectl`'s setter and ignore it, so the command verifies the result and
-rotates through the injected controller when needed.
+`get-fold` reads the angle from the simulator's log, so it also sees moves made
+in Device Hub. `--json` adds `source`: `log` (exact), `set` (the last angle
+conductor set, nothing has moved it since), or `panel` (nothing has moved the
+hinge since it booted; inferred from the lit display, so `book` reads as `open`).
+
+`set-orientation` works on foldables too, but by another route: they accept
+`devicectl`'s setter and ignore it, so on a foldable the command rotates through
+Device Hub's orientation picker instead.
 
 ### Attach to an existing browser (CDP)
 

@@ -3,58 +3,83 @@
 Hinge and orientation control for foldable iOS simulators (iPhone Duo,
 Xcode 27.1+).
 
-`tools/build-fold.sh` builds `conductor-fold.dylib` into
-`packages/cli/drivers/ios-fold/`. The CLI injects it into the booted
-simulator's `locationd` on the first `set-fold`, then drives the hinge by
-writing an angle to `/tmp/conductor-fold-<UDID>`.
+`tools/build-fold.sh` builds `conductor-fold`, a host-side helper, into
+`packages/cli/drivers/ios-fold/`. Nothing is injected into the simulator.
 
-It also drives orientation, via `/tmp/conductor-orientation-<UDID>`. Foldables
-accept `devicectl device orientation set` and then ignore it — their pose
-machine owns orientation — so `set-orientation` checks the result and rotates
-through the relay when the device didn't take it. The relay's vocabulary is its
-own: `portrait`, `pud`, `landscape-left`, `landscape-right`, `faceup`,
-`facedown`.
+## How it works
 
-## Why injection
+A fold is a vendor-defined HID event. Device Hub's hinge slider sends it over
+CoreDevice's remote-HID channel to the guest's `dtuhidd`, which hands it to
+`locationd`, whose CoreMotion relay synthesises the hinge event SpringBoard
+folds on. `conductor-fold` opens that channel from the host the same way:
 
-Apple ships no fold setter. `simctl` has nothing, and `devicectl` only *reads*
-the angle (`device motion hinge-angle`) — and Xcode 27.2 dropped even that. A fold is an AVP event — `{source:
-"hinge-slider-control", type: "range", value: <angle>}` — that Device Hub sends
-over CoreDevice's remote-HID channel to the guest's `dtuhidd`, which hands it to
-`locationd`, whose `CMDeviceStateRelayManager` synthesises the hinge IOHID event
-(type 44) SpringBoard folds on. Orientation is the same channel with a different
-source, `orientation-picker-control`.
+1. `-[SimDevice lookup:error:]` of
+   `com.apple.coredevice.feature.remote.hid.vendordefined` gives a send right.
+2. libxpc's simulator bridge turns it into a connection:
+   `xpc_endpoint_create_mach_port_4sim` → `xpc_connection_create_from_endpoint`
+   → `xpc_connection_enable_sim2host_4sim` → resume.
+3. Each event is `{messageType: "IndigoVendorDefinedEvent", isBarrier: false,
+   featureIdentifier, payload: {usagePage: 0xFF61, usage: 91, version: 0,
+   data}}`, followed by `xpc_connection_send_barrier`. dtuhidd never replies.
 
-Every other way in is closed:
+The `data` record is built by the CLI (`src/drivers/ios-fold-wire.ts`, pinned
+byte for byte in `tests/fold.test.ts` against a captured Device Hub event):
 
-- **Conductor's Indigo channel** (the one `ios-hid` uses for touches) cannot
-  carry it. backboardd's `SimHIDVirtualServiceManager` accepts only event types
-  `{1, 2, 6, 11, 17}`; the hinge event is 44. Targeting the AVP service by its
-  `dtuhidd` id crashes backboardd — those ids are a different namespace.
-- **SpringBoard's own `SBSDisplayToolService`** (`swapDisplayWithSettings:`,
-  `replayHingeSamples…`) is gated on `com.apple.springboard.sbdisplay`, and the
-  simulator refuses to launch any process carrying a restricted entitlement.
-- **Making our own HID device** needs `IOHIDUserDeviceCreate`, a host-kernel
-  user client the simulator can't hand out.
-- **`dtuhidd`'s XPC services** are reachable by name but drop unprivileged peers
-  immediately, whatever the message shape.
+- Hinge: source `hinge-slider-control`, type `range`, value = angle as a
+  little-endian double. 152 bytes.
+- Orientation: source `orientation-picker-control`, type `enum`, value one of
+  `portrait`, `pud`, `landscape-left`, `landscape-right`, `faceup`, `facedown`.
 
-So the dylib feeds the relay from inside `locationd`, which is the same input
-Device Hub produces — just without the UI.
+`set-fold` sweeps the hinge from its current angle with smoothstep steps 33 ms
+apart (600 ms in all), so SpringBoard sees a fold rather than a jump.
 
-## Notes
+The connection must stay open briefly after the last send: dtuhidd only handles
+a peer's messages once its session is up, and an immediate cancel drops a
+single event (multi-step sweeps hid this).
 
-- Injection lasts until `locationd` restarts; the CLI re-injects when the pid
-  recorded in `/tmp/conductor-fold-<UDID>.pid` no longer matches.
-- Restarting `locationd` resets CoreMotion's relay to a 0° hinge, i.e. it folds
-  the device. The CLI reads the angle before injecting and restores it after, so
-  injection doesn't quietly change the pose.
-- The relay entry point is `startUpdatesForPhysicalDevice:` up to iOS 27.1 and
-  `startUpdatesForPhysicalDevice:aopAngle:` from 27.2; the dylib hooks both.
-- `get-fold` reads `/tmp/conductor-fold-<UDID>.angle`, which the dylib rewrites
-  from the relay's `setEffectiveAngle:`, so Device Hub moves show up too. Without
-  an injected controller it falls back to `devicectl device motion hinge-angle`
-  (Xcode 27.1 only), then injects. With no hinge reader, the angle restored after
-  injection is inferred from the live panel: cover → 0°, inner → 180°.
-- A simulator process's `/tmp` is the host's `/tmp`, so the control files are
-  UDID-scoped — several foldables can be booted at once.
+Foldables accept `devicectl device orientation set` and then ignore it, and
+devicectl's readback on them lags the device, so `set-orientation` always uses
+the orientation picker on a device with two integrated panels.
+
+## Protocol
+
+```
+conductor-fold <UDID>   # stdin:
+{"usagePage":65377,"usage":91,"events":[{"atMs":0,"data":"<hex>"}, ...]}
+```
+
+Each event is sent `atMs` after the first (absolute deadlines). Prints one line,
+`{"ok":true,"sent":N}` or `{"ok":false,"error":"..."}`.
+
+## Reading the angle
+
+Nothing on the host can read the hinge: `devicectl device motion hinge-angle`
+exists only in Xcode 27.1. `get-fold` instead reads the guest log, where
+locationd logs `[Interpolation] Starting interpolation to <angle>` for every
+hinge input it receives, so moves made from Device Hub show up too. Only the
+current locationd's lines count (its relay starts over when it restarts), and
+when conductor set the angle last, only lines since then are read.
+
+Fallbacks, reported in `get-fold --json` as `source`:
+
+- `log` — the last hinge input locationd logged.
+- `set` — no input since conductor last set the angle, so that angle stands.
+- `panel` — no hinge input since locationd started: the lit panel gives
+  cover → 0°, inner → 180°. Can't tell book from open.
+
+Limits: locationd doesn't log a target equal to its current angle, so a
+`set-fold` to the current angle is a no-op. Reading the log takes a second or
+more, so `set-fold` (which reads, sweeps, then confirms the final step in the
+log) takes a few seconds rather than being instant.
+
+## Why not the other routes
+
+- **Conductor's Indigo channel** (`ios-hid`, for touches) can't carry it:
+  backboardd's `SimHIDVirtualServiceManager` accepts only event types
+  `{1, 2, 6, 11, 17}`; the hinge event is 44.
+- **SpringBoard's `SBSDisplayToolService`** is gated on
+  `com.apple.springboard.sbdisplay`, a restricted entitlement the simulator won't
+  launch.
+- **Connecting to dtuhidd from inside the guest** fails: its XPC services drop
+  unprivileged guest peers. The host-side connection above is what Device Hub
+  uses, and it's accepted.

@@ -26,8 +26,8 @@ build-ios-inproc:
 build-ios-capture:
 	packages/ios-capture/tools/build-capture.sh
 
-# Fold controller for foldable simulators, injected into the device's locationd
-# → $(CLI_DRIVERS)/ios-fold/conductor-fold.dylib
+# Host-side hinge/orientation helper for foldable simulators
+# → $(CLI_DRIVERS)/ios-fold/conductor-fold
 build-ios-fold:
 	packages/ios-fold/tools/build-fold.sh
 
