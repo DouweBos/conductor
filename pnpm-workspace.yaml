@@ -3,6 +3,18 @@ packages:
   - 'packages/studio-ui'
   - 'apps/studio'
 
-onlyBuiltDependencies:
-  - electron
-  - esbuild
+# Link packages from one shared store so a new worktree's install is near-instant.
+enableGlobalVirtualStore: true
+
+allowBuilds:
+  electron: true
+  electron-winstaller: false
+  esbuild: true
+  protobufjs: false
+
+# @uiw/codemirror-theme-github imports @babel/runtime and @lezer/highlight without declaring them; the global virtual store does not hoist it.
+packageExtensions:
+  "@uiw/codemirror-theme-github":
+    dependencies:
+      "@babel/runtime": "^7.28.6"
+      "@lezer/highlight": "^1.2.3"

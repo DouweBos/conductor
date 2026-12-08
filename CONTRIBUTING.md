@@ -40,7 +40,7 @@ conductor/
 
 ### Prerequisites
 
-- Node.js and pnpm 10
+- Node.js and pnpm 12 (pinned in `.mise.toml`)
 - **iOS/tvOS:** Xcode with command-line tools
 - **Android:** Android SDK with `adb` on `PATH`
 

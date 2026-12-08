@@ -1,17 +1,13 @@
 {
   "setup": {
     "copy": [
-      ".claude",
-      "node_modules",
-      "apps/studio/node_modules",
-      "packages/cli/node_modules",
-      "packages/studio-ui/node_modules"
+      ".claude"
     ],
     "symlink": [],
     "commands": [
       "mise trust",
       "mise install",
-      "pnpm install"
+      "mise exec -- pnpm install --frozen-lockfile"
     ]
   },
   "terminals": [

@@ -144,6 +144,8 @@ jobs:
         run: pnpm electron-builder --config electron-builder.release.cjs --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # electron-builder drops every dependency it finds in pnpm's global virtual store.
+          pnpm_config_enable_global_virtual_store: "false"
           # Signing: the bare common name — electron-builder adds the
           # "Developer ID Application:" prefix and rejects values that already
           # have it. Auto-discovery must stay on or electron-builder ignores the

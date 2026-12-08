@@ -1,7 +1,7 @@
 {
   "name": "conductor",
   "private": true,
-  "packageManager": "pnpm@10.30.3",
+  "packageManager": "pnpm@12.24.0",
   "scripts": {
     "build": "make build",
     "build:cli": "pnpm --filter @houwert/conductor build",
