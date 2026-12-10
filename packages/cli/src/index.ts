@@ -185,6 +185,7 @@ import { resolveSessionName, DeviceSelectionError, isWebDeviceId } from './devic
 import { parseCdpDeviceId } from './drivers/cdp-discovery.js';
 import { checkForUpdates } from './update-check.js';
 import { findPkgRoot } from './pkg-root.js';
+import { isKnownCommand, resolveHelpKey } from './command-help.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -473,9 +474,10 @@ async function main(): Promise<void> {
   // Handle help and unknown commands before device resolution —
   // no point prompting for a device if we're just printing help or erroring out.
   if (!command || argv['help']) {
-    if (command && argv['help'] && COMMAND_HELP[command]) {
+    const helpKey = command ? resolveHelpKey(COMMAND_HELP, command, rest) : undefined;
+    if (helpKey && argv['help']) {
       console.log(
-        `Usage: conductor ${command} [options]\n\n${COMMAND_HELP[command]}\n\n${OPTIONS_HELP}`
+        `Usage: conductor ${helpKey} [options]\n\n${COMMAND_HELP[helpKey]}\n\n${OPTIONS_HELP}`
       );
     } else {
       console.log(HELP);
@@ -506,7 +508,7 @@ async function main(): Promise<void> {
     ...(command === 'daemon-stop' && argv['all'] ? ['daemon-stop'] : []),
   ]);
 
-  if (!NO_DEVICE_COMMANDS.has(command) && !COMMAND_HELP[command]) {
+  if (!NO_DEVICE_COMMANDS.has(command) && !isKnownCommand(COMMAND_HELP, command)) {
     console.error(`Unknown command: ${command}`);
     console.error('Run `conductor --help` for usage.');
     process.exit(1);
