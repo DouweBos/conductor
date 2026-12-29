@@ -9,7 +9,7 @@
  * Driver binaries are bundled inside the npm package under drivers/android/ and
  * drivers/ios/ — no separate Conductor/JVM installation required.
  */
-import { execFileSync, spawn } from 'child_process';
+import { execFileSync, spawn, spawnSync } from 'child_process';
 import crypto from 'crypto';
 import http from 'http';
 import https from 'https';
@@ -1130,12 +1130,43 @@ export function macosForeground(): boolean {
   return process.env.CONDUCTOR_MACOS_FOREGROUND === '1';
 }
 
+/**
+ * Where ConductorAX runs from. One path for every conductor version: macOS keys the
+ * Screen Recording grant to it, so a new path per version meant granting again on
+ * every update. Upgrades replace the app here in place.
+ */
+export const MACOS_AX_HOME = path.join(os.homedir(), '.conductor', 'macos-ax', 'ConductorAX.app');
+
+export const PRIVACY_PANES = {
+  accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
+  screenRecording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
+} as const;
+
+/** Exact steps to grant one permission to the running macOS driver. */
+export function macosPermissionHint(
+  permission: keyof typeof PRIVACY_PANES,
+  appPath = macosForeground()
+    ? path.join(MACOS_DRIVER_CACHE, 'Debug', MACOS_RUNNER_APP)
+    : MACOS_AX_HOME
+): string {
+  const name = permission === 'accessibility' ? 'Accessibility' : 'Screen & System Audio Recording';
+  return (
+    `Allow ${appPath}\n` +
+    `in System Settings ▸ Privacy & Security ▸ ${name}. If it is listed and already on, remove it\n` +
+    `with "−" and add it again. Open the pane with:\n` +
+    `  open '${PRIVACY_PANES[permission]}'\n` +
+    'Then restart the driver: `conductor --device macos daemon-stop`.'
+  );
+}
+
 /** One-time setup steps the active macOS driver needs, for error messages and docs. */
 export function macosSetupHint(): string {
   if (!macosForeground()) {
     return (
-      'The macOS driver needs two one-time approvals for ConductorAX in System Settings ▸\n' +
-      'Privacy & Security: Accessibility, and Screen & System Audio Recording (for screenshots).\n' +
+      `The macOS driver needs two one-time approvals for ConductorAX (${MACOS_AX_HOME})\n` +
+      'in System Settings ▸ Privacy & Security: Accessibility, and Screen & System Audio Recording\n' +
+      `(for screenshots). Open them with:\n  open '${PRIVACY_PANES.accessibility}'\n` +
+      `  open '${PRIVACY_PANES.screenRecording}'\n` +
       'Restart the driver after granting (`conductor --device macos daemon-stop`).'
     );
   }
@@ -1148,15 +1179,72 @@ export function macosSetupHint(): string {
   );
 }
 
+/** ConductorAX at its stable path, installed or replaced from this version's build. */
 async function macosAxApp(): Promise<string> {
-  const app = path.join(await getDriversDir(), 'macos-ax', 'ConductorAX.app');
-  if (!fs.existsSync(app)) {
+  const bundled = path.join(await getDriversDir(), 'macos-ax', 'ConductorAX.app');
+  if (!fs.existsSync(bundled)) {
     throw new Error(
-      `Conductor macOS driver not found at ${app}.\n` +
+      `Conductor macOS driver not found at ${bundled}.\n` +
         `Run 'packages/macos-ax/tools/build-ax.sh' (or 'make build-macos-ax') from the repo root.`
     );
   }
-  return app;
+  await installMacosAx(bundled, MACOS_AX_HOME);
+  return MACOS_AX_HOME;
+}
+
+const axExecutable = (app: string) => path.join(app, 'Contents', 'MacOS', 'conductor-ax');
+
+/**
+ * Copy `src` over `dest` when they differ, keeping the path (and so the TCC client)
+ * the same. A running copy is stopped first; the caller starts the new one.
+ */
+export async function installMacosAx(src: string, dest: string): Promise<boolean> {
+  const realSrc = fs.realpathSync(src);
+  if (fs.existsSync(dest) && filesEqual(axExecutable(realSrc), axExecutable(dest))) return false;
+  const before = fs.existsSync(dest) ? signingRequirement(dest) : undefined;
+  const after = signingRequirement(realSrc);
+  if (!after || after.includes('cdhash')) {
+    log(
+      `ConductorAX at ${realSrc} is ad-hoc signed, so macOS asks for its permissions again after every ` +
+        'rebuild. Build it with CONDUCTOR_SIGN_IDENTITY set to a Developer ID identity.'
+    );
+  } else if (before && before !== after) {
+    log(
+      'ConductorAX is now signed by a different identity, so macOS asks for its permissions again once.'
+    );
+  }
+  log(`Installing ConductorAX at ${dest}`);
+  await killMacosAx({ appPath: dest });
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  // ditto into a sibling, then swap: a half-copied app is never at `dest`.
+  const tmp = `${dest}.tmp-${process.pid}`;
+  fs.rmSync(tmp, { recursive: true, force: true });
+  await spawnAndWait('ditto', [realSrc, tmp]);
+  await spawnAndWait('xattr', ['-dr', 'com.apple.quarantine', tmp]).catch(() => {});
+  fs.rmSync(dest, { recursive: true, force: true });
+  fs.renameSync(tmp, dest);
+  return true;
+}
+
+function filesEqual(a: string, b: string): boolean {
+  try {
+    const sa = fs.statSync(a);
+    const sb = fs.statSync(b);
+    if (sa.size !== sb.size) return false;
+    const hash = (f: string) =>
+      crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+    return hash(a) === hash(b);
+  } catch {
+    return false;
+  }
+}
+
+/** The app's designated requirement — what macOS matches a permission grant against. */
+export function signingRequirement(app: string): string | undefined {
+  const res = spawnSync('codesign', ['-d', '-r-', app], { encoding: 'utf-8' });
+  const out = `${res.stdout ?? ''}${res.stderr ?? ''}`;
+  const m = out.match(/designated => (.*)/);
+  return m?.[1].trim();
 }
 
 /**
@@ -1172,7 +1260,7 @@ export async function startMacOSDriver(port = MACOS_BASE_PORT): Promise<void> {
       return;
     }
     log(`Replacing the macOS background driver on port ${port} — it runs an older build`);
-    await killMacosAx();
+    await killMacosAx({ port });
     const deadline = Date.now() + 5000;
     while ((await isPortOpen(port)) && Date.now() < deadline) await sleep(100);
   }
@@ -1284,22 +1372,46 @@ export async function isStaleMacOSDriver(port: number): Promise<boolean> {
 }
 
 /** Every running ConductorAX, whichever conductor version or path it came from. */
-async function killMacosAx(): Promise<void> {
-  // Anchored on an absolute, space-free executable path so shells that merely
-  // mention it don't match.
-  await spawnAndWait('pkill', [
-    '-f',
-    '^/[^ ]*/ConductorAX\\.app/Contents/MacOS/conductor-ax',
-  ]).catch(() => {});
+/**
+ * Stop the ConductorAX listening on `port`, or every one running from `appPath`.
+ * Never all of them: another conductor (Argus's bundled copy, another version)
+ * may be driving the Mac through its own.
+ */
+async function killMacosAx(target: { port: number } | { appPath: string }): Promise<void> {
+  if ('appPath' in target) {
+    const exe = path.join(target.appPath, 'Contents', 'MacOS', 'conductor-ax');
+    await spawnAndWait('pkill', ['-f', `^${exe.replace(/[.[\]()*+?^$|\\]/g, '\\$&')}( |$)`]).catch(
+      () => {}
+    );
+    return;
+  }
+  const pids = (
+    spawnSync('lsof', ['-nP', `-iTCP:${target.port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf-8' })
+      .stdout ?? ''
+  )
+    .split('\n')
+    .map(Number)
+    .filter((pid) => pid > 0);
+  for (const pid of pids) {
+    const cmd =
+      spawnSync('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf-8' }).stdout ?? '';
+    if (/\/ConductorAX\.app\/Contents\/MacOS\/conductor-ax/.test(cmd)) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {
+        /* already gone */
+      }
+    }
+  }
 }
 
-/** Stop whichever macOS driver is running; xcodebuild exits with its runner. */
-export async function stopMacOSDriver(): Promise<void> {
+/** Stop the macOS driver on `port`; xcodebuild exits with its runner. */
+export async function stopMacOSDriver(port = MACOS_BASE_PORT): Promise<void> {
   // Match full executable paths — a bare name would also hit any shell whose
   // command line merely mentions it.
   const runner = path.join(MACOS_DRIVER_CACHE, 'Debug', MACOS_RUNNER_APP, 'Contents', 'MacOS');
   await spawnAndWait('pkill', ['-f', `^${runner}/`]).catch(() => {});
-  await killMacosAx();
+  await killMacosAx({ port });
 }
 
 // ── Physical device bootstrap ─────────────────────────────────────────────────

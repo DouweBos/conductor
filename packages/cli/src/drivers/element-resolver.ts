@@ -34,7 +34,12 @@ export interface ResolvedElement {
   bounds: { x: number; y: number; width: number; height: number };
   text?: string;
   id?: string;
+  /** iOS/macOS: what a text field, combo box or pop-up currently holds. */
+  fieldValue?: string;
 }
+
+// Text fields, secure/search fields, text areas, combo boxes and pop-up buttons.
+const IOS_FIELD_TYPES = new Set([49, 50, 45, 52, 15, 14]);
 
 // XCUIElementType rawValues that represent interactive controls.
 // Approximates “prefer clickable” when sorting, since AXElement does not expose clickable.
@@ -257,6 +262,9 @@ export function findIOSElement(root: AXElement, sel: ElementSelector): ResolvedE
     bounds: { x: X, y: Y, width: Width, height: Height },
     text: iosTextOf(node) || undefined,
     id: node.identifier || undefined,
+    ...(IOS_FIELD_TYPES.has(node.elementType) && typeof node.value === 'string'
+      ? { fieldValue: node.value }
+      : {}),
   };
 }
 

@@ -5,6 +5,8 @@ struct HTTPRequest {
     let method: String
     let path: String
     let query: [String: String]
+    /// Lowercased names.
+    var headers: [String: String] = [:]
     let body: Data
 }
 
@@ -111,13 +113,14 @@ final class HTTPServer {
         let lines = head.components(separatedBy: "\r\n")
         let parts = lines.first?.split(separator: " ") ?? []
         guard parts.count >= 2 else { return nil }
-        var length = 0
+        var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             let kv = line.split(separator: ":", maxSplits: 1)
-            if kv.count == 2, kv[0].trimmingCharacters(in: .whitespaces).lowercased() == "content-length" {
-                length = Int(kv[1].trimmingCharacters(in: .whitespaces)) ?? 0
+            if kv.count == 2 {
+                headers[kv[0].trimmingCharacters(in: .whitespaces).lowercased()] = kv[1].trimmingCharacters(in: .whitespaces)
             }
         }
+        let length = Int(headers["content-length"] ?? "") ?? 0
         let body = data[headerEnd.upperBound...]
         guard body.count >= length else { return nil }
         let target = String(parts[1])
@@ -125,6 +128,7 @@ final class HTTPServer {
         var query: [String: String] = [:]
         for item in comps?.queryItems ?? [] { query[item.name] = item.value ?? "" }
         let path = (comps?.path ?? target).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        return HTTPRequest(method: String(parts[0]), path: path, query: query, body: Data(body.prefix(length)))
+        return HTTPRequest(method: String(parts[0]), path: path, query: query, headers: headers,
+                           body: Data(body.prefix(length)))
     }
 }

@@ -1,3 +1,4 @@
+import { describeLeases, waitForLeases } from './daemon/leases.js';
 import { spawn } from 'child_process';
 import { resolveAndroidTool, androidSpawnEnv } from './android/sdk.js';
 import { getSession } from './session.js';
@@ -21,11 +22,15 @@ import {
   generateWebSessionId,
   isUnqualifiedWebId,
   macosSetupHint,
+  macosPermissionHint,
+  macosForeground,
   isStaleMacOSDriver,
   startMacOSDriver,
+  stopMacOSDriver,
 } from './drivers/bootstrap.js';
 import {
   startDaemon,
+  stopDaemon,
   findRunningWebSession,
   listDaemonSessions,
   daemonStatus,
@@ -249,14 +254,59 @@ export async function getDriver(sessionName = 'default'): Promise<AnyDriver> {
           `Run: conductor daemon-start --device macos\n${macosSetupHint()}`
       );
     }
-    // The driver outlives CLI invocations; re-assert the session's app each time
-    // so a command never lands on the IDE the user happens to be typing in.
-    const status = await macDriver.status();
-    if (status.accessibility === false) {
-      throw new Error(`The macOS driver has no Accessibility permission yet.\n${macosSetupHint()}`);
+    let status = await macDriver.status();
+    // CONDUCTOR_MACOS_FOREGROUND picks the driver when it starts; a command run with
+    // the other setting would silently use the wrong one, so switch drivers instead.
+    const running = macDriverMode(status);
+    const wanted = macosForeground() ? 'foreground' : 'background';
+    if (running !== wanted) {
+      process.stderr.write(
+        `Switching the macOS driver from ${running} to ${wanted} ` +
+          `(CONDUCTOR_MACOS_FOREGROUND is ${wanted === 'foreground' ? '' : 'not '}set to 1).\n`
+      );
+      const held = await waitForLeases(deviceId, 60_000, (leases) =>
+        process.stderr.write(
+          `Waiting for other conductor commands on this Mac first:\n${describeLeases(leases)}\n`
+        )
+      );
+      if (held.length) {
+        throw new Error(
+          `Not switching the macOS driver: other conductor commands are still using it:\n${describeLeases(held)}`
+        );
+      }
+      await stopDaemon(deviceId);
+      await stopMacOSDriver(port);
+      await startDaemon(deviceId);
+      await waitForPort(port).catch((err: Error) => {
+        throw new Error(`${err.message}\n${macosSetupHint()}`);
+      });
+      status = await macDriver.status();
     }
-    const { appId } = await getSession(sessionName);
-    if (appId) await macDriver.setTarget(appId);
+    if (status.accessibility === false) {
+      throw new Error(
+        `The macOS driver has no Accessibility permission.\n${macosPermissionHint('accessibility', appPathOf(status.executable))}`
+      );
+    }
+    // The driver outlives CLI invocations; re-assert the session's app (and pinned
+    // window) each time so a command never lands on the IDE the user is typing in.
+    const { appId, macWindowId } = await getSession(sessionName);
+    if (appId)
+      await macDriver.setTarget(appId, wanted === 'background' ? (macWindowId ?? 0) : undefined);
+    if (appId && wanted === 'background')
+      macDriver.scope = { bundleId: appId, windowId: macWindowId };
+    if (macWindowOverride) {
+      // This command drives that window; fails, rather than falling back, when none matches.
+      if (wanted !== 'background') {
+        throw new Error(
+          '--window needs the background macOS driver (unset CONDUCTOR_MACOS_FOREGROUND).'
+        );
+      }
+      if (!appId)
+        throw new Error('--window needs an app: run `conductor launch-app <bundleId>` first.');
+      macDriver.scope = { bundleId: appId };
+      const window = await macDriver.findWindow(macWindowOverride);
+      macDriver.scope = { bundleId: appId, windowId: window.id };
+    }
     driver = macDriver;
   } else if (platform === 'web') {
     const browser = webBrowserName(deviceId);
@@ -566,4 +616,21 @@ export async function runInlineFlow(
     const msg = err instanceof Error ? err.message : String(err);
     return { success: false, stdout: '', stderr: msg, exitCode: 1 };
   }
+}
+
+let macWindowOverride: { title?: string; url?: string } | undefined;
+
+/** `--window <title>` / `--window-url <text>`: the macOS window this command drives. */
+export function setMacWindowOverride(w: { title?: string; url?: string } | undefined): void {
+  macWindowOverride = w;
+}
+
+/** Which macOS driver answered: only ConductorAX reports a mode. */
+export function macDriverMode(status: { mode?: string }): 'background' | 'foreground' {
+  return status.mode === 'background' ? 'background' : 'foreground';
+}
+
+/** `.../ConductorAX.app/Contents/MacOS/conductor-ax` → `.../ConductorAX.app`. */
+export function appPathOf(executable: string | undefined): string | undefined {
+  return executable?.replace(/\/Contents\/MacOS\/[^/]+$/, '');
 }

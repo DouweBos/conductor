@@ -427,7 +427,7 @@ async function main(): Promise<void> {
             await stopWatchOSDriver(sessionName);
           } else if (driverPlatform === 'macos') {
             // The runner drives the real mouse and keyboard; never leave it behind.
-            await stopMacOSDriver();
+            await stopMacOSDriver(driverPort);
           } else {
             await stopAndroidDriver(sessionName, driverPort);
           }

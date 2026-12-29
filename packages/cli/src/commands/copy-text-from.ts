@@ -1,4 +1,5 @@
-export const HELP = `  copy-text-from <element>             Read an element's text; print it and copy to the device clipboard
+export const HELP = `  copy-text-from <element>             Read an element's text (a field's value); print it and copy it to
+                                       the device clipboard (macOS: print only, your clipboard is left alone)
     --id <id>                         Match by accessibility id instead of text
     --text <text>                     Match by text only (not id)
     --index <n>                       Pick the nth match (0-based)`;
@@ -6,6 +7,8 @@ export const HELP = `  copy-text-from <element>             Read an element's te
 import { runDirect } from '../runner.js';
 import { printSuccess, printError, OutputOptions } from '../output.js';
 import { IOSDriver } from '../drivers/ios.js';
+import { MacDriver } from '../drivers/macos.js';
+import { macTextWithin, type MacAXElement } from '../drivers/mac-inspect.js';
 import { AndroidDriver } from '../drivers/android.js';
 import { WebDriver } from '../drivers/web.js';
 import { VegaDriver } from '../drivers/vega.js';
@@ -32,7 +35,11 @@ export async function copyTextFrom(
 
   let copied = '';
   const result = await runDirect(async (driver) => {
-    let el: { text?: string };
+    let el: {
+      text?: string;
+      fieldValue?: string;
+      bounds?: { x: number; y: number; width: number; height: number };
+    };
     if (driver instanceof IOSDriver) {
       el = await waitForIOSElement(
         (o) => driver.viewHierarchy(false, [], { cache: o?.cached }).then((h) => h.axElement),
@@ -51,11 +58,16 @@ export async function copyTextFrom(
       return;
     }
 
-    copied = el.text ?? '';
+    // On a Mac a field's label is its title; what it holds is the value.
+    copied = (driver instanceof MacDriver ? el.fieldValue : undefined) ?? el.text ?? '';
+    if (!copied && driver instanceof MacDriver && el.bounds) {
+      const root = (await driver.viewHierarchy(false, [], { cache: true })).axElement;
+      copied = macTextWithin(root as MacAXElement, el.bounds);
+    }
     // Mirror Maestro's copyTextFrom by also landing the value on the device clipboard
     // where the platform supports it (iOS simulator). Best-effort — the text is the
-    // primary output regardless.
-    if (driver instanceof IOSDriver) {
+    // primary output regardless. Not on a Mac: that's the user's own clipboard.
+    if (driver instanceof IOSDriver && !(driver instanceof MacDriver)) {
       await driver.clipboardWrite(copied).catch(() => {});
     }
   }, sessionName);

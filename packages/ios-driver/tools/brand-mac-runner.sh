@@ -17,5 +17,7 @@ for APP in "$@"; do
   cp "$ICNS" "$APP/Contents/Resources/AppIcon.icns"
   $PB -c "Delete :CFBundleIconFile" "$APP/Contents/Info.plist" 2>/dev/null || true
   $PB -c "Add :CFBundleIconFile string AppIcon" "$APP/Contents/Info.plist"
-  codesign --force --sign - --timestamp=none --preserve-metadata=entitlements "$APP"
+  # A real identity keeps the runner's Accessibility grant across conductor updates;
+  # ad-hoc signatures are keyed to one build. Same identifier and entitlements each time.
+  codesign --force --sign "${CONDUCTOR_SIGN_IDENTITY:--}" --timestamp=none --preserve-metadata=identifier,entitlements "$APP"
 done

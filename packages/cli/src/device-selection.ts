@@ -64,6 +64,10 @@ export async function resolveSessionName(
     sessionName = match.id;
   } else if (explicitDevice !== undefined) {
     sessionName = explicitDevice;
+  } else if ((argv['platform'] as string | undefined)?.toLowerCase() === 'macos') {
+    // There's exactly one Mac, and it isn't "booted" until its driver runs, so
+    // auto-picking would fall through to whatever the default session last used.
+    sessionName = 'macos';
   } else {
     let picked: string | undefined;
     try {

@@ -166,7 +166,13 @@ apps, or need the app in front — its window can even be covered or on another
 display. One-time setup: allow **ConductorAX** in System Settings ▸ Privacy &
 Security ▸ **Accessibility** and ▸ **Screen & System Audio Recording**, then
 restart the driver (`conductor --device macos daemon-stop`; the next command
-starts it). Both grants carry over to later conductor versions.
+starts it). ConductorAX is installed at one fixed path,
+`~/.conductor/macos-ax/ConductorAX.app`, replaced in place and Developer ID signed, so
+both grants carry over to later conductor versions. A missing permission error names
+that path and the System Settings pane to open. `daemon-status` shows which macOS
+driver runs (background or foreground) and its permissions; a command run with the
+other `CONDUCTOR_MACOS_FOREGROUND` setting switches drivers and says so.
+`--platform macos` always means this Mac.
 
 The background driver clicks by pressing an element's accessibility action, so
 custom-drawn views with no action, long press, modifier clicks, hover and drag
@@ -270,7 +276,7 @@ Parallel agents each get their own `--session <name>` so they don't collide.
 | `conductor session [--clear] [--list]` | Show, clear, or list sessions                                                                        |
 | `conductor daemon-start`               | Start the per-session background daemon (keeps the driver warm — do this for any multi-step session) |
 | `conductor daemon-status`              | Show daemon status                                                                                   |
-| `conductor daemon-stop [--all]`        | Stop this session's daemon (`--all` = every session)                                                 |
+| `conductor daemon-stop [--all]`        | Stop this session's daemon (`--all` = every session). Waits up to `--wait <s>` (60) for other conductor processes' commands on it, then refuses; `--force` stops anyway |
 | `conductor device-pool --list`         | List devices + pool status                                                                           |
 | `conductor device-pool --acquire`      | Claim a free device (prints id); `--device <id>` claims that one, `--owner <pid>` holds the claim     |
 | `conductor device-pool --release <id>` | Release a device back to the pool                                                                    |

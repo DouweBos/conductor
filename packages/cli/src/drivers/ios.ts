@@ -38,6 +38,12 @@ export interface AXElement {
 export interface IOSViewHierarchy {
   axElement: AXElement;
   depth: number;
+  /** macOS background driver: why the tree may be stale (e.g. the window is covered). */
+  warning?: string;
+  /** macOS background driver: the driven window's title and page URL, and its pixels per point. */
+  windowTitle?: string;
+  url?: string;
+  scale?: number;
 }
 
 export interface IOSDeviceInfo {
@@ -128,6 +134,11 @@ export class IOSDriver {
     );
   }
 
+  /** Extra headers on every driver request. */
+  protected requestHeaders(): Record<string, string> {
+    return {};
+  }
+
   protected request(
     method: 'GET' | 'POST',
     path: string,
@@ -141,6 +152,7 @@ export class IOSDriver {
         path,
         method,
         headers: {
+          ...this.requestHeaders(),
           ...(bodyBuf
             ? { 'Content-Type': 'application/json', 'Content-Length': bodyBuf.length }
             : {}),

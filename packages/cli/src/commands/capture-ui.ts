@@ -5,6 +5,8 @@ import path from 'path';
 import { getDriver } from '../runner.js';
 import { printError, printSuccess, OutputOptions } from '../output.js';
 import { IOSDriver } from '../drivers/ios.js';
+import { MacDriver } from '../drivers/macos.js';
+import { inspectMacToText, type MacAXElement } from '../drivers/mac-inspect.js';
 import { AndroidDriver } from '../drivers/android.js';
 import { WebDriver } from '../drivers/web.js';
 import { VegaDriver } from '../drivers/vega.js';
@@ -25,6 +27,8 @@ export interface CaptureBundle {
     deviceId: string;
     width: number;
     height: number;
+    /** Screenshot pixels per coordinate unit (macOS: 2 on Retina). Taps take coordinates, not pixels. */
+    scale?: number;
   };
   screenshot: {
     kind: 'composite';
@@ -71,6 +75,7 @@ export async function captureUI(
     let hierarchy: unknown;
     let a11ySnapshot: A11ySnapshotEntry[];
     let screenshotBuf: Buffer;
+    let scale: number | undefined;
 
     if (driver instanceof IOSDriver) {
       platform = driver.platform;
@@ -85,6 +90,11 @@ export async function captureUI(
       hierarchy = { axElement: built.hierarchy, depth: vh.depth };
       a11ySnapshot = built.a11ySnapshot;
       screenshotBuf = shot;
+      if (driver instanceof MacDriver) {
+        // Same elements and refs as `inspect`, so either one's @eN works with tap-on.
+        a11ySnapshot = inspectMacToText(vh.axElement as MacAXElement).entries;
+        scale = vh.scale ?? 2;
+      }
     } else if (driver instanceof WebDriver) {
       platform = 'web';
       const [info, vh, shot] = await Promise.all([
@@ -129,6 +139,7 @@ export async function captureUI(
         deviceId: sessionName,
         width,
         height,
+        ...(scale ? { scale } : {}),
       },
       screenshot: {
         kind: 'composite',

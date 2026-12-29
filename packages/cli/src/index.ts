@@ -179,6 +179,9 @@ import { recordVideo, HELP as recordVideoHelp } from './commands/record-video.js
 import { assertScreenshot, HELP as assertScreenshotHelp } from './commands/assert-screenshot.js';
 import { menu, HELP as menuHelp } from './commands/menu.js';
 import { windowCommand, HELP as windowHelp } from './commands/window.js';
+import { tabCommand, HELP as tabHelp } from './commands/tab.js';
+import { acquireLease } from './daemon/leases.js';
+import { setMacWindowOverride } from './runner.js';
 import { getSession, updateSession } from './session.js';
 import { pickDevice } from './device-picker.js';
 import { resolveSessionName, DeviceSelectionError, isWebDeviceId } from './device-selection.js';
@@ -233,6 +236,7 @@ const COMMAND_HELP: Record<string, string> = {
   'hide-keyboard': hideKeyboardHelp,
   menu: menuHelp,
   window: windowHelp,
+  tab: tabHelp,
   scroll: scrollHelp,
   swipe: swipeHelp,
   'scroll-until-visible': scrollUntilVisibleHelp,
@@ -288,7 +292,11 @@ const COMMAND_HELP: Record<string, string> = {
 const OPTIONS_HELP = `Options:
   --device <id>     Target device ID (also keys the session and daemon)
   --device-name <n> Target a booted device by name (resolved to ID from booted devices)
-  --platform <p>    Filter to devices of this platform (ios, android, tvos, watchos, web, vega, roku, macos)
+  --platform <p>    Filter to devices of this platform (ios, android, tvos, watchos, web, vega, roku, macos);
+                    macos always means this Mac
+  --window <text>   macOS: drive the window whose title is (or contains) <text> for this command, and keep
+                    it pinned; fails instead of using another window when none matches
+  --window-url <t>  macOS: same, by the page URL of a browser window
   --cdp-url <url>   Attach the web driver to an existing browser over CDP (e.g. an
                     Electron app started with --remote-debugging-port). Remembered per session.
   --cdp-target <id> Pick which CDP page target to control (see \`conductor web-targets\`)
@@ -316,6 +324,8 @@ async function main(): Promise<void> {
       'options',
       'version',
       'clear',
+      'raise',
+      'in-tab',
       'list',
       'verbose',
       'check',
@@ -361,6 +371,8 @@ async function main(): Promise<void> {
       'follow',
     ],
     string: [
+      'window',
+      'window-url',
       'device',
       'output',
       'direction',
@@ -485,6 +497,17 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  // Daemon management, and commands that stream until interrupted, hold no lease.
+  const LEASE_FREE_COMMANDS = new Set([
+    'daemon-start',
+    'daemon-stop',
+    'daemon-status',
+    'logs',
+    'input-server',
+    'stream-server',
+    'session',
+  ]);
+
   // Commands that don't need a device session
   const NO_DEVICE_COMMANDS = new Set([
     'list-devices',
@@ -529,6 +552,22 @@ async function main(): Promise<void> {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     }
+  }
+
+  // Lets daemon-stop wait for this command rather than kill the driver under it.
+  if (!NO_DEVICE_COMMANDS.has(command) && !LEASE_FREE_COMMANDS.has(command)) {
+    acquireLease(sessionName, command);
+  }
+
+  // macOS: --window / --window-url pick the window for this one command.
+  const windowFlag = argv['window'] as string | undefined;
+  const windowUrlFlag = argv['window-url'] as string | undefined;
+  if (windowFlag !== undefined || windowUrlFlag !== undefined) {
+    if (!windowFlag && !windowUrlFlag) {
+      console.error('Error: --window / --window-url need some title or URL text.');
+      process.exit(1);
+    }
+    setMacWindowOverride(windowUrlFlag ? { url: windowUrlFlag } : { title: windowFlag });
   }
 
   // CDP attach settings (web only): --cdp-url/--cdp-target map to the env the daemon
@@ -899,7 +938,25 @@ async function main(): Promise<void> {
       break;
 
     case 'window':
-      exitCode = await windowCommand(rest, { clear: argv['clear'] as boolean }, opts, sessionName);
+      exitCode = await windowCommand(
+        rest,
+        {
+          clear: argv['clear'] as boolean,
+          raise: argv['raise'] as boolean,
+          url: argv['url'] as string | undefined,
+        },
+        opts,
+        sessionName
+      );
+      break;
+
+    case 'tab':
+      exitCode = await tabCommand(
+        rest,
+        { url: argv['url'], title: argv['title'], raise: argv['raise'] as boolean },
+        opts,
+        sessionName
+      );
       break;
 
     case 'menu':
@@ -1039,7 +1096,7 @@ async function main(): Promise<void> {
 
     case 'open-link': {
       const url = rest[0] ?? (argv['url'] as string | undefined) ?? '';
-      exitCode = await openLink(url, opts, sessionName);
+      exitCode = await openLink(url, opts, sessionName, argv['in-tab'] === true);
       break;
     }
 
@@ -1287,7 +1344,10 @@ async function main(): Promise<void> {
       break;
 
     case 'daemon-stop':
-      exitCode = await daemonStop(opts, sessionName, argv['all'] as boolean);
+      exitCode = await daemonStop(opts, sessionName, argv['all'] as boolean, {
+        force: argv['force'] as boolean,
+        waitSeconds: argv['wait'] !== undefined ? Number(argv['wait']) : undefined,
+      });
       break;
 
     case 'daemon-status':

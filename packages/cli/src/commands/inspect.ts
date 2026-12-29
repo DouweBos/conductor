@@ -4,6 +4,9 @@ export const HELP = `  inspect [--dump]                     Print UI hierarchy (
 import { getDriver } from '../runner.js';
 import { printError, printData, OutputOptions } from '../output.js';
 import { IOSDriver } from '../drivers/ios.js';
+import { MacDriver } from '../drivers/macos.js';
+import { inspectMacToText, macSnapshot, type MacAXElement } from '../drivers/mac-inspect.js';
+import { saveSnapshot } from '../snapshot-store.js';
 import { AndroidDriver } from '../drivers/android.js';
 import { WebDriver } from '../drivers/web.js';
 import { VegaDriver } from '../drivers/vega.js';
@@ -108,7 +111,19 @@ export async function inspect(
 
     let text: string;
 
-    if (driver instanceof IOSDriver) {
+    if (driver instanceof MacDriver) {
+      const hierarchy = await driver.viewHierarchy(false);
+      const result = inspectMacToText(hierarchy.axElement as MacAXElement);
+      // Refs from inspect work with `tap-on @eN`, like capture-ui's.
+      await saveSnapshot(sessionName, macSnapshot(result.refs, sessionName));
+      const header = [
+        hierarchy.windowTitle !== undefined && `window: ${JSON.stringify(hierarchy.windowTitle)}`,
+        hierarchy.url && `url: ${hierarchy.url}`,
+        `coordinates: window points (screenshots are ${hierarchy.scale ?? 2}x: divide pixels by ${hierarchy.scale ?? 2})`,
+      ].filter(Boolean);
+      text = `${header.join('\n')}\n\n${result.text}`;
+      if (hierarchy.warning) process.stderr.write(`warning: ${hierarchy.warning}\n`);
+    } else if (driver instanceof IOSDriver) {
       const hierarchy = await driver.viewHierarchy(false);
       text = inspectIOSToText(hierarchy.axElement);
     } else if (driver instanceof WebDriver) {

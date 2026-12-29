@@ -224,6 +224,7 @@ export async function screenshot(
         : '';
   const margin = flags.margin ?? DEFAULT_MARGIN_PX;
 
+  let scaleNote = '';
   const result = await runDirect(async (driver) => {
     const {
       buffer: buf,
@@ -311,11 +312,20 @@ export async function screenshot(
     }
 
     await fs.writeFile(resolvedPath, out);
+    if (driver instanceof IOSDriver && driver.platform === 'macos' && !sel) {
+      // Taps and inspect use window points; Retina screenshots have 2 pixels per point.
+      const { width: pw, height: ph } = readPngDimensions(out);
+      const info = await driver.deviceInfo().catch(() => undefined);
+      if (info?.widthPoints) {
+        const scale = Math.round((pw / info.widthPoints) * 100) / 100;
+        scaleNote = ` — ${pw}x${ph} px for a ${info.widthPoints}x${info.heightPoints} pt window (${scale}x; tap coordinates are px / ${scale})`;
+      }
+    }
   }, sessionName);
 
   if (result.success) {
     const suffix = sel ? ` (${label})` : '';
-    printSuccess(`screenshot saved to ${resolvedPath}${suffix}`, opts);
+    printSuccess(`screenshot saved to ${resolvedPath}${suffix}${scaleNote}`, opts);
     return 0;
   } else {
     printError(`screenshot — failed\n${result.stderr}`, opts);

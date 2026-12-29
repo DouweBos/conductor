@@ -14,6 +14,20 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { IOSDriver } from './ios.js';
+import {
+  type BrowserTab,
+  type BrowserWindowRef,
+  isScriptableBrowser,
+  listTabsScript,
+  listWindowsScript,
+  parseScriptWindows,
+  pickScriptWindow,
+  navigateScript,
+  parseTabs,
+  pickTab,
+  selectTabScript,
+  tabSelectRaises,
+} from './mac-browser.js';
 
 /** Fixed device ID for the host Mac — there is only ever one. */
 export const MACOS_DEVICE_ID = 'macos';
@@ -27,13 +41,53 @@ export interface MacWindow {
   subrole?: string;
   /** On screen over the driven window (child panel, popover, hover card): in its tree and screenshots. */
   overlay?: boolean;
+  /** WindowServer window number; what `window focus` pins. */
+  id?: number;
+  /** The app's key window: the one posted key presses reach. */
+  key?: boolean;
+  /** Page URL, for browser windows. */
+  url?: string;
+}
+
+export interface MacWindowFocus {
+  title: string;
+  frame: MacWindow['frame'];
+  /** Whether a window is pinned (false after `--clear`). */
+  pinned: boolean;
+  id?: number;
+  bundleId?: string;
+  url?: string;
+  key?: boolean;
+  /** Nothing of it shows: Chromium pauses such pages. */
+  covered?: boolean;
+  warning?: string;
 }
 
 export type MacModifier = 'command' | 'shift' | 'option' | 'control' | 'function';
 
 export class MacDriver extends IOSDriver {
+  /**
+   * App and window this CLI process drives, sent with each request: the driver is
+   * shared, and its own pin is whatever the last `window focus` set.
+   */
+  scope?: { bundleId: string; windowId?: number };
+
   constructor(port: number) {
     super(port, '127.0.0.1', MACOS_DEVICE_ID, 'macos', false);
+  }
+
+  protected override requestHeaders(): Record<string, string> {
+    if (!this.scope) return {};
+    return {
+      'X-Conductor-Target': this.scope.bundleId,
+      'X-Conductor-Window': String(this.scope.windowId ?? 0),
+    };
+  }
+
+  /** The window `--window` / `--window-url` names, without pinning it for other clients. */
+  async findWindow(by: { title?: string; url?: string }): Promise<MacWindow> {
+    const { windows } = await this.getBackground<{ windows: MacWindow[] }>('windows', '--window');
+    return matchWindow(windows, by);
   }
 
   private unsupportedOnMac(operation: string, alternative?: string): never {
@@ -56,11 +110,17 @@ export class MacDriver extends IOSDriver {
     x: number,
     y: number,
     duration?: number,
-    opts: { modifiers?: MacModifier[]; count?: number } = {}
+    opts: {
+      modifiers?: MacModifier[];
+      count?: number;
+      /** The resolved element, in window points: picks it among overlapping elements. */
+      frame?: { x: number; y: number; width: number; height: number };
+    } = {}
   ): Promise<void> {
     await this.post('touch', {
       x,
       y,
+      ...(opts.frame ? { frame: opts.frame } : {}),
       ...(duration !== undefined ? { duration } : {}),
       ...(opts.modifiers?.length ? { modifiers: opts.modifiers } : {}),
       ...(opts.count ? { count: opts.count } : {}),
@@ -69,13 +129,21 @@ export class MacDriver extends IOSDriver {
   }
 
   /** Which driver answered, and (background driver) its permission state. */
-  async status(): Promise<{ mode?: string; accessibility?: boolean; screenRecording?: boolean }> {
+  async status(): Promise<{
+    mode?: string;
+    accessibility?: boolean;
+    screenRecording?: boolean;
+    executable?: string;
+  }> {
     return this.get('status');
   }
 
-  /** Point the driver at the app under test instead of whatever is frontmost. */
-  async setTarget(bundleId: string): Promise<void> {
-    await this.post('target', { bundleId });
+  /**
+   * Point the driver at the app under test instead of whatever is frontmost, and
+   * (background driver) at the window `window focus` pinned; 0 unpins.
+   */
+  async setTarget(bundleId: string, windowId?: number): Promise<void> {
+    await this.post('target', { bundleId, ...(windowId !== undefined ? { windowId } : {}) });
     this.invalidateHierarchyCache();
   }
 
@@ -176,9 +244,90 @@ export class MacDriver extends IOSDriver {
     this.unsupportedOnMac('clear-keychain', 'it would wipe your own login keychain');
   }
 
-  override async openLink(url: string): Promise<void> {
-    await run('open', [url]);
+  /**
+   * In a scriptable browser, load the URL in the driven window's current tab:
+   * `open` would hand it to the default browser, which may pop a new or mini window.
+   * Without a pinned window (or `inTab`), anything goes through `open`.
+   */
+  override async openLink(url: string, opts: { inTab?: boolean } = {}): Promise<void> {
+    // Only a window `window focus` pinned by default: the front one may be a tab the user is reading.
+    const w = await this.browserWindow('open-link', !opts.inTab).catch((err: Error) => {
+      if (opts.inTab) throw err;
+      return undefined;
+    });
+    if (w) await this.osascript(navigateScript(w.bundleId, w.id, url), w.bundleId);
+    else await run('open', [url]);
     this.invalidateHierarchyCache();
+  }
+
+  /** Tabs of the driven browser window, in tab-strip order. */
+  async listTabs(): Promise<BrowserTab[]> {
+    const w = await this.browserWindow('tab list', true);
+    return parseTabs(await this.osascript(listTabsScript(w.bundleId, w.id), w.bundleId));
+  }
+
+  /** Make the matching tab current in the driven window; resolves to it. */
+  async focusTab(by: { url?: string; title?: string }, raise = false): Promise<BrowserTab> {
+    const w = await this.browserWindow('tab focus', true);
+    const tab = pickTab(
+      parseTabs(await this.osascript(listTabsScript(w.bundleId, w.id), w.bundleId)),
+      by
+    );
+    if (tab.active) return tab;
+    if (tabSelectRaises(w.bundleId) && !raise) {
+      throw new Error(
+        `${w.bundleId} can only switch tabs by bringing the window forward, which would take the key window ` +
+          `from whoever is using the browser. Pass --raise to allow that, or load the page in the current tab ` +
+          `with \`conductor open-link "${tab.url}"\` instead (that stays in the background).`
+      );
+    }
+    await this.osascript(selectTabScript(w.bundleId, w.id, tab.index), w.bundleId);
+    this.invalidateHierarchyCache();
+    return { ...tab, active: true };
+  }
+
+  /**
+   * The driven window of a scriptable browser, as its AppleScript window id. Only
+   * a pinned window (`window focus` / --window) by default: the front one may be
+   * the user's.
+   */
+  private async browserWindow(
+    what: string,
+    pinnedOnly: boolean
+  ): Promise<{ bundleId: string; id: string }> {
+    const running = await this.get<{ runningAppBundleId?: string }>('runningApp').catch(
+      (): { runningAppBundleId?: string } => ({})
+    );
+    const bundleId = running.runningAppBundleId;
+    if (!bundleId || !isScriptableBrowser(bundleId)) {
+      throw new Error(
+        `${what} works in a browser (Dia, Chrome, Arc, Brave, Edge, Vivaldi, Safari); conductor is driving ` +
+          `${bundleId ?? 'no app'}. Run \`conductor launch-app <browser bundle id>\` or \`window focus\` a browser window.`
+      );
+    }
+    const r = await this.getBackground<{ windows: MacWindow[]; pinned?: boolean }>('windows', what);
+    const window = r.windows.find((w) => w.focused);
+    if (!window || (pinnedOnly && !r.pinned)) {
+      throw new Error(
+        `${what} needs the window to work in: run \`conductor window focus <title> | --url <text>\` ` +
+          'first, or pass --window / --window-url (it never falls back to the front window)'
+      );
+    }
+    const ref: BrowserWindowRef = { bundleId, url: window.url, title: window.title };
+    const all = parseScriptWindows(await this.osascript(listWindowsScript(bundleId), bundleId));
+    return { bundleId, id: pickScriptWindow(all, ref).id };
+  }
+
+  private async osascript(script: string, bundleId: string): Promise<string> {
+    return run('osascript', ['-e', script]).catch((err: Error) => {
+      // -1743: not authorized to send Apple events.
+      if (!/-1743|not allowed|not authori[sz]ed/i.test(err.message)) throw err;
+      throw new Error(
+        `${err.message}\nconductor reaches browser tabs through AppleScript: allow the app running conductor ` +
+          `to control ${bundleId} in System Settings ▸ Privacy & Security ▸ Automation ` +
+          `(open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Automation').`
+      );
+    });
   }
 
   /** The host's real clipboard — there is no separate device pasteboard. */
@@ -216,11 +365,7 @@ export class MacDriver extends IOSDriver {
   protected async postBackground<T>(route: string, body: unknown = {}): Promise<T> {
     const { status, data } = await this.request('POST', `/${route}`, body);
     const text = data.toString('utf-8');
-    if (status === 404) {
-      throw new Error(
-        `${route} needs the background macOS driver — unset CONDUCTOR_MACOS_FOREGROUND and restart the daemon`
-      );
-    }
+    if (status === 404) throw new Error(foregroundCant(route));
     if (status < 200 || status >= 300) {
       let message = text.slice(0, 200);
       try {
@@ -235,26 +380,37 @@ export class MacDriver extends IOSDriver {
 
   /** The target app's windows; `focused` marks the one conductor drives. */
   async listWindows(): Promise<MacWindow[]> {
-    return (await this.get<{ windows: MacWindow[] }>('windows')).windows;
+    return (await this.getBackground<{ windows: MacWindow[] }>('windows', 'window list')).windows;
   }
 
   /**
-   * Focus a window by title (empty title: follow the front window again) and/or
-   * move and resize the target window, in points. Resolves to its new frame.
+   * Drive a window by title or page URL (empty title: follow the front window again)
+   * and/or move and resize the target window, in points.
    */
   async setWindow(change: {
     title?: string;
+    url?: string;
+    raise?: boolean;
     width?: number;
     height?: number;
     x?: number;
     y?: number;
-  }): Promise<{ title: string; frame: MacWindow['frame'] }> {
-    const result = await this.postBackground<{ title: string; frame: MacWindow['frame'] }>(
-      'window',
-      change
-    );
+  }): Promise<MacWindowFocus> {
+    const result = await this.postBackground<MacWindowFocus>('window', change);
     this.invalidateHierarchyCache();
     return result;
+  }
+
+  /** GET a route only ConductorAX serves; the foreground driver can't target windows. */
+  private async getBackground<T>(route: string, what: string): Promise<T> {
+    const { status, data } = await this.request('GET', `/${route}`);
+    if (status === 404) throw new Error(foregroundCant(what));
+    if (status < 200 || status >= 300) {
+      throw new Error(
+        `macOS driver GET ${route} failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
+      );
+    }
+    return JSON.parse(data.toString('utf-8')) as T;
   }
 
   /** Record the target window to an H.264 .mp4 until stopRecording(). */
@@ -279,6 +435,40 @@ export class MacDriver extends IOSDriver {
   async stopStream(): Promise<void> {
     await this.postBackground('stream/stop');
   }
+}
+
+/**
+ * The window a title or URL names: an exact title, else the one window whose
+ * title (or page URL) contains the text. Never a guess: none or several throw.
+ */
+export function matchWindow(windows: MacWindow[], by: { title?: string; url?: string }): MacWindow {
+  const real = windows.filter((w) => w.id);
+  const what =
+    by.url !== undefined ? `a URL containing "${by.url}"` : `a title containing "${by.title}"`;
+  let matches: MacWindow[];
+  if (by.url !== undefined) {
+    const needle = by.url.toLowerCase();
+    matches = real.filter((w) => w.url?.toLowerCase().includes(needle));
+  } else {
+    const needle = (by.title ?? '').toLowerCase();
+    const exact = real.filter((w) => w.title.toLowerCase() === needle);
+    matches = exact.length ? exact : real.filter((w) => w.title.toLowerCase().includes(needle));
+  }
+  const list = (ws: MacWindow[]) =>
+    ws.map((w) => `  "${w.title}"${w.url ? `  ${w.url}` : ''}`).join('\n');
+  if (matches.length === 0) throw new Error(`no window has ${what}. Windows:\n${list(real)}`);
+  if (matches.length > 1)
+    throw new Error(
+      `${matches.length} windows have ${what}, so be more specific:\n${list(matches)}`
+    );
+  return matches[0];
+}
+
+function foregroundCant(what: string): string {
+  return (
+    `The foreground macOS driver (CONDUCTOR_MACOS_FOREGROUND=1) can't do ${what}: it only drives the ` +
+    "app's front window with the real pointer. Unset CONDUCTOR_MACOS_FOREGROUND to use the background driver."
+  );
 }
 
 async function isRunning(bundleId: string): Promise<boolean> {

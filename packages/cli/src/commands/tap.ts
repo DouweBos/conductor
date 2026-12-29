@@ -116,7 +116,11 @@ export async function tap(
       );
     }
 
-    let el: { centerX: number; centerY: number };
+    let el: {
+      centerX: number;
+      centerY: number;
+      bounds?: { x: number; y: number; width: number; height: number };
+    };
     if (flags.at) {
       // Coordinate tap: skip element resolution entirely.
       const { x, y } = await resolvePoint(flags.at, driver);
@@ -130,7 +134,20 @@ export async function tap(
           `warning: ${query} — ${staleReason}; re-run capture-ui if the tap misses\n`
         );
       }
-      el = { centerX: entry.centerX, centerY: entry.centerY };
+      el = {
+        centerX: entry.centerX,
+        centerY: entry.centerY,
+        ...(entry.frame
+          ? {
+              bounds: {
+                x: entry.frame.x,
+                y: entry.frame.y,
+                width: entry.frame.w,
+                height: entry.frame.h,
+              },
+            }
+          : {}),
+      };
     } else if (driver instanceof IOSDriver) {
       el = await waitForIOSElement(
         (o) => driver.viewHierarchy(false, [], { cache: o?.cached }).then((h) => h.axElement),
@@ -160,6 +177,7 @@ export async function tap(
         await driver.tap(el.centerX, el.centerY, undefined, {
           modifiers,
           count: flags.doubleTap ? 2 : 1,
+          ...(el.bounds ? { frame: el.bounds } : {}),
         });
       } else if (flags.longPress) {
         if (driver instanceof AndroidDriver) {

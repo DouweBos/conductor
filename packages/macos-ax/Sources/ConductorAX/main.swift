@@ -12,17 +12,22 @@ func body<T: Decodable>(_ req: HTTPRequest, _: T.Type) throws -> T {
     }
 }
 
-struct Point: Decodable { let x: Double; let y: Double; let duration: Double?; let modifiers: [String]?; let count: Int? }
+struct Rect: Decodable { let x: Double; let y: Double; let width: Double; let height: Double }
+/// `frame`: the element the CLI resolved, in window points; it picks among overlapping elements.
+struct Point: Decodable { let x: Double; let y: Double; let duration: Double?; let modifiers: [String]?; let count: Int?; let frame: Rect? }
 struct Swipe: Decodable { let startX: Double; let startY: Double; let endX: Double; let endY: Double }
 struct ScrollBy: Decodable { let x: Double; let y: Double; let deltaX: Double; let deltaY: Double }
 struct Text: Decodable { let text: String }
 struct Erase: Decodable { let charactersToErase: Int }
 struct Key: Decodable { let key: String; let modifiers: [String]? }
-struct Bundle: Decodable { let bundleId: String }
+struct Bundle: Decodable { let bundleId: String; let windowId: UInt32? }
 struct AppId: Decodable { let appId: String }
 struct MenuPath: Decodable { let path: [String] }
 struct OutputPath: Decodable { let path: String }
-struct WindowChange: Decodable { let title: String?; let width: Double?; let height: Double?; let x: Double?; let y: Double? }
+struct WindowChange: Decodable {
+    let title: String?; let url: String?; let raise: Bool?
+    let width: Double?; let height: Double?; let x: Double?; let y: Double?
+}
 
 let needsForeground = "needs the real pointer — set CONDUCTOR_MACOS_FOREGROUND=1 to use the foreground driver"
 
@@ -55,7 +60,16 @@ func hierarchy() throws -> [String: Any] {
     func depth(_ n: [String: Any]) -> Int {
         1 + ((n["children"] as? [[String: Any]])?.map(depth).max() ?? 0)
     }
-    return ["axElement": root, "depth": depth(root)]
+    var result: [String: Any] = ["axElement": root, "depth": depth(root)]
+    if let window = target.window {
+        result["windowTitle"] = AX.string(window, kAXTitleAttribute) ?? ""
+        if let url = Target.webArea(in: window).flatMap(Target.pageURL) { result["url"] = url }
+    }
+    result["scale"] = target.scale
+    if let window = target.window, let area = Target.webArea(in: window), Actions.isChromium(area), target.isCovered() {
+        result["warning"] = Actions.coveredMessage(window)
+    }
+    return result
 }
 
 enum Windows {
@@ -63,22 +77,29 @@ enum Windows {
     /// and positions are in points; x/y are global screen coordinates.
     static func change(_ c: WindowChange) throws -> [String: Any] {
         var target = try Target.resolve()
-        if let title = c.title {
-            if title.isEmpty {
-                Target.windowTitle = nil
-            } else {
-                guard let el = Target.window(titled: title, in: target.app) else {
-                    let titles = Target.windows(of: target.app).map { AX.string($0, kAXTitleAttribute) ?? "" }
-                    throw DriverError(.precondition, "\(target.bundleId) has no window titled \"\(title)\" "
-                        + "(windows: \(titles.map { "\"\($0)\"" }.joined(separator: ", ")))")
-                }
-                if (AX.attr(el, kAXMinimizedAttribute) as Bool?) == true { AX.set(el, kAXMinimizedAttribute, kCFBooleanFalse) }
-                AX.perform(el, kAXRaiseAction)
-                Target.windowTitle = AX.string(el, kAXTitleAttribute) ?? title
-                Thread.sleep(forTimeInterval: 0.2)
-            }
+        var warning: String?
+        if c.title?.isEmpty == true && c.url == nil {
+            Target.windowID = nil
             target = try Target.resolve()
             WindowCapture.shared.retarget(target)
+        } else if c.title != nil || c.url != nil {
+            let el = try find(title: c.title, url: c.url, in: target.app, bundleId: target.bundleId)
+            guard let id = Target.id(of: el) else {
+                throw DriverError(.precondition, "that window has no window-server number to pin it by")
+            }
+            if c.raise == true {
+                if (AX.attr(el, kAXMinimizedAttribute) as Bool?) == true { AX.set(el, kAXMinimizedAttribute, kCFBooleanFalse) }
+                AX.perform(el, kAXRaiseAction)
+                // Main makes it the app's key window, so key presses reach it, still without activating the app.
+                AX.set(el, kAXMainAttribute, kCFBooleanTrue)
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            // Lock the app too: following the frontmost app would lose the pinned window.
+            Target.bundleId = target.bundleId
+            Target.windowID = id
+            target = try Target.resolve()
+            WindowCapture.shared.retarget(target)
+            warning = Actions.prepareWebContent(target)
         }
         if c.width != nil || c.height != nil || c.x != nil || c.y != nil {
             guard let el = target.window, let frame = AX.frame(el) else {
@@ -101,10 +122,49 @@ enum Windows {
             target = try Target.resolve()
         }
         let f = target.window.flatMap(AX.frame) ?? target.frame
-        return [
+        var result: [String: Any] = [
             "title": target.window.flatMap { AX.string($0, kAXTitleAttribute) } ?? "",
             "frame": ["x": f.minX, "y": f.minY, "width": f.width, "height": f.height],
+            "pinned": Target.windowID != nil,
+            "bundleId": target.bundleId,
+            "covered": target.isCovered(),
+            "key": target.window.map { Actions.isKeyWindow($0, of: target.app) } ?? false,
         ]
+        if let id = Target.windowID { result["id"] = Int(id) }
+        if let url = target.window.flatMap(Target.webArea(in:)).flatMap(Target.pageURL) { result["url"] = url }
+        if let warning { result["warning"] = warning }
+        return result
+    }
+
+    /// Exact title, else the one window whose title (or page URL) contains the text.
+    static func find(title: String?, url: String?, in app: AXUIElement, bundleId: String) throws -> AXUIElement {
+        let all = Target.windows(of: app)
+        let titleOf = { (el: AXUIElement) in AX.string(el, kAXTitleAttribute) ?? "" }
+        let matches: [AXUIElement]
+        let what: String
+        if let url {
+            matches = all.filter { w in
+                guard let page = Target.webArea(in: w).flatMap(Target.pageURL) else { return false }
+                return page.range(of: url, options: .caseInsensitive) != nil
+            }
+            what = "a page URL containing \"\(url)\""
+        } else {
+            let title = title ?? ""
+            if let exact = all.first(where: { titleOf($0).compare(title, options: .caseInsensitive) == .orderedSame }) {
+                return exact
+            }
+            matches = all.filter { titleOf($0).range(of: title, options: .caseInsensitive) != nil }
+            what = "a title containing \"\(title)\""
+        }
+        let list = all.map { "\"\(titleOf($0))\"" }.joined(separator: ", ")
+        guard let first = matches.first else {
+            throw DriverError(.precondition, "\(bundleId) has no window with \(what) (windows: \(list))")
+        }
+        guard matches.count == 1 else {
+            throw DriverError(.precondition, "\(matches.count) windows of \(bundleId) have \(what): "
+                + matches.map { "\"\(titleOf($0))\"" }.joined(separator: ", ") + " — be more specific")
+        }
+        return first
     }
 }
 
@@ -144,7 +204,8 @@ func handle(_ req: HTTPRequest) throws -> HTTPResponse {
         let p = try body(req, Point.self)
         if p.duration != nil { throw DriverError(.precondition, "long press \(needsForeground)") }
         if !(p.modifiers ?? []).isEmpty { throw DriverError(.precondition, "modifier clicks \(needsForeground)") }
-        try Actions.click(CGPoint(x: p.x, y: p.y), count: p.count ?? 1, in: try Target.resolve())
+        let hint = p.frame.map { CGRect(x: $0.x, y: $0.y, width: $0.width, height: $0.height) }
+        try Actions.click(CGPoint(x: p.x, y: p.y), count: p.count ?? 1, in: try Target.resolve(), hint: hint)
     case "rightClick":
         let p = try body(req, Point.self)
         try Actions.rightClick(CGPoint(x: p.x, y: p.y), in: try Target.resolve())
@@ -157,15 +218,17 @@ func handle(_ req: HTTPRequest) throws -> HTTPResponse {
         let s = try body(req, ScrollBy.self)
         try Actions.scroll(CGPoint(x: s.x, y: s.y), dx: s.deltaX, dy: s.deltaY, in: try Target.resolve())
     case "inputText":
-        Actions.inputText(try body(req, Text.self).text, in: try Target.resolve())
+        try Actions.inputText(try body(req, Text.self).text, in: try Target.resolve())
     case "replaceText":
         try Actions.replaceText(try body(req, Text.self).text, in: try Target.resolve())
     case "eraseText":
-        Actions.eraseText(try body(req, Erase.self).charactersToErase, in: try Target.resolve())
+        try Actions.eraseText(try body(req, Erase.self).charactersToErase, in: try Target.resolve())
     case "pressKey":
         let k = try body(req, Key.self)
         guard Keys.isKnown(k.key) else { throw DriverError(.precondition, "Unknown key \(k.key)") }
-        Keys.press(k.key, modifiers: k.modifiers ?? [], pid: try Target.resolve().pid)
+        let target = try Target.resolve()
+        try Actions.requireKeyWindow(target, for: "The key press")
+        Keys.press(k.key, modifiers: k.modifiers ?? [], pid: target.pid)
     case "keyboard":
         return .json(["isKeyboardVisible": false])
     case "launchApp":
@@ -175,8 +238,10 @@ func handle(_ req: HTTPRequest) throws -> HTTPResponse {
     case "runningApp":
         return .json(["runningAppBundleId": Target.runningTarget() ?? Target.frontmostBundleId() ?? ""])
     case "target":
-        let id = try body(req, Bundle.self).bundleId
-        Target.bundleId = id.isEmpty ? nil : id
+        let b = try body(req, Bundle.self)
+        Target.bundleId = b.bundleId.isEmpty ? nil : b.bundleId
+        // The CLI re-asserts the pinned window each command, so a restarted driver keeps it.
+        if let w = b.windowId { Target.windowID = w == 0 ? nil : w }
     case "menu":
         try Actions.menu(try body(req, MenuPath.self).path, in: try Target.resolve())
     case "restoreFocus":
@@ -192,19 +257,25 @@ func handle(_ req: HTTPRequest) throws -> HTTPResponse {
     case "stream/stop":
         WindowCapture.shared.stopStreaming()
     case "windows":
-        let t = try Target.resolve()
-        let overlays = t.overlayElements()
-        return .json(["windows": Target.windows(of: t.app).map { el -> [String: Any] in
+        // Listing must still work when the pinned window has closed: it's how you pick another.
+        let t = try? Target.resolve()
+        let app = try t?.app ?? Target.application()
+        let overlays = t?.overlayElements() ?? []
+        return .json(["windows": Target.windows(of: app).map { el -> [String: Any] in
             let f = AX.frame(el) ?? .zero
-            return [
+            var entry: [String: Any] = [
                 "title": AX.string(el, kAXTitleAttribute) ?? "",
                 "subrole": AX.string(el, kAXSubroleAttribute) ?? "",
+                "id": Int(Target.id(of: el) ?? 0),
+                "key": Actions.isKeyWindow(el, of: app),
                 "overlay": overlays.contains { CFEqual($0, el) },
                 "frame": ["x": f.minX, "y": f.minY, "width": f.width, "height": f.height],
-                "focused": t.window.map { CFEqual($0, el) } ?? false,
+                "focused": Target.windowID.map { $0 == Target.id(of: el) } ?? (t?.window.map { CFEqual($0, el) } ?? false),
                 "minimized": (AX.attr(el, kAXMinimizedAttribute) as Bool?) ?? false,
             ]
-        }])
+            if let url = Target.webArea(in: el).flatMap(Target.pageURL) { entry["url"] = url }
+            return entry
+        }, "pinned": Target.windowID != nil])
     case "window":
         return .json(try Windows.change(try body(req, WindowChange.self)))
     case "hover":
@@ -239,6 +310,22 @@ _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedVal
 if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
 
 let server = try HTTPServer(port: port) { req in
+    // Several CLI clients share this driver. A request naming its app and window
+    // (X-Conductor-Target / X-Conductor-Window) drives those without moving the
+    // pin others rely on; requests run one at a time, so this can't interleave.
+    let saved = (Target.bundleId, Target.windowID)
+    var scoped = false
+    if !["window", "target", "status"].contains(req.path), let bundleId = req.headers["x-conductor-target"], !bundleId.isEmpty {
+        scoped = true
+        Target.bundleId = bundleId
+        Target.windowID = UInt32(req.headers["x-conductor-window"] ?? "").flatMap { $0 == 0 ? nil : $0 }
+    }
+    defer {
+        if scoped {
+            Target.bundleId = saved.0
+            Target.windowID = saved.1
+        }
+    }
     do { return try handle(req) } catch let error as DriverError { return error.response } catch {
         return DriverError(error.localizedDescription).response
     }

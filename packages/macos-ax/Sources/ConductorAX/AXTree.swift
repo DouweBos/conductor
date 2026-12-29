@@ -67,12 +67,13 @@ struct AXSnapshot {
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
         kAXValueAttribute, kAXIdentifierAttribute, kAXPositionAttribute, kAXSizeAttribute,
         kAXEnabledAttribute, kAXSelectedAttribute, kAXFocusedAttribute,
-        kAXPlaceholderValueAttribute, kAXChildrenAttribute,
+        kAXPlaceholderValueAttribute, kAXChildrenAttribute, "AXDOMIdentifier", "AXExpanded",
     ] as CFArray
 
     let origin: CGPoint
-    let maxDepth = 60
-    let maxNodes = 8000
+    // Web pages nest deep: a React form control can sit 80+ levels below the window.
+    let maxDepth = 200
+    let maxNodes = 20000
     private var nodes = 0
 
     init(origin: CGPoint) {
@@ -102,8 +103,11 @@ struct AXSnapshot {
                 frame = ["X": p.x - origin.x, "Y": p.y - origin.y, "Width": s.width, "Height": s.height]
             }
         }
+        var identifier = at(5) as? String ?? ""
+        // Web pages carry their ids as DOM ids, so `--id` can match them.
+        if identifier.isEmpty, let dom = at(13) as? String { identifier = dom }
         var dict: [String: Any] = [
-            "identifier": at(5) as? String ?? "",
+            "identifier": identifier,
             "frame": frame,
             "label": at(3) as? String ?? "",
             "elementType": ElementType.of(role: role, subrole: subrole),
@@ -111,6 +115,10 @@ struct AXSnapshot {
             "selected": (at(9) as? Bool) ?? false,
             "hasFocus": (at(10) as? Bool) ?? false,
         ]
+        // Raw AX role for the macOS inspect output (web switches, checkboxes, comboboxes).
+        if !role.isEmpty { dict["role"] = role }
+        if !subrole.isEmpty { dict["subrole"] = subrole }
+        if let expanded = at(14) as? Bool { dict["expanded"] = expanded }
         if let title = at(2) as? String, !title.isEmpty { dict["title"] = title }
         if let value = Self.stringValue(at(4)) { dict["value"] = value }
         if let placeholder = at(11) as? String { dict["placeholderValue"] = placeholder }

@@ -11,6 +11,8 @@ export interface Session {
   cdpUrl?: string;
   /** CDP page target ID this web session drives (one per Electron webview/tile). */
   cdpTargetId?: string;
+  /** macOS: window number of the window `window focus` pinned, re-asserted each command. */
+  macWindowId?: number;
 }
 
 const CONDUCTOR_DIR = path.join(os.homedir(), '.conductor');
