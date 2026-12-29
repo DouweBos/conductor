@@ -72,30 +72,76 @@ enum Actions {
             reveal(below)
             hit = below
         } else {
-            hit = try element(at: point, in: target)
-            if !AX.actions(hit).contains(kAXPressAction), let inner = pressableDescendant(of: hit, at: g) {
-                hit = inner
+            hit = try clickable(at: point, in: target)
+        }
+        if activate(hit, count: count) { return }
+        guard isWebContent(hit) else {
+            throw DriverError(.precondition, "\(AX.describe(hit)) has no accessibility action to click — "
+                + "set CONDUCTOR_MACOS_FOREGROUND=1 to drive it with the real pointer")
+        }
+        // Chromium/Electron serve a reduced tree without AXPress until asked for full
+        // accessibility; it takes ~1.5s to rebuild, so poll the point again.
+        if enableFullAccessibility(target.app), target.frame.contains(g) {
+            for _ in 0..<30 {
+                Thread.sleep(forTimeInterval: 0.1)
+                if let fresh = try? clickable(at: point, in: target), activate(fresh, count: count) { return }
             }
         }
+        // Nothing here has a default action (e.g. plain text), but WebKit and
+        // Chromium still dispatch a click to the element, which bubbles to handlers.
+        for _ in 0..<max(count, 1) { AX.perform(hit, kAXPressAction) }
+    }
+
+    private static func clickable(at point: CGPoint, in target: Target) throws -> AXUIElement {
+        let hit = try element(at: point, in: target)
+        if !AX.actions(hit).contains(kAXPressAction),
+           let inner = pressableDescendant(of: hit, at: target.toGlobal(point)) {
+            return inner
+        }
+        return hit
+    }
+
+    /// Press, focus or select the first element of `hit`'s lineage that supports it.
+    private static func activate(_ hit: AXUIElement, count: Int) -> Bool {
         for el in lineage(hit) {
             let role = AX.role(el)
             if textRoles.contains(role) {
                 AX.set(el, kAXFocusedAttribute, kCFBooleanTrue)
-                return
+                return true
             }
             if AX.actions(el).contains(kAXPressAction) {
                 for _ in 0..<max(count, 1) { AX.perform(el, kAXPressAction) }
-                return
+                return true
             }
             // Table and outline rows select rather than press.
             if role == kAXRowRole, AX.isSettable(el, kAXSelectedAttribute) {
                 AX.set(el, kAXSelectedAttribute, kCFBooleanTrue)
-                return
+                return true
             }
         }
-        throw DriverError(.precondition, "\(AX.describe(hit)) has no accessibility action to click — "
-            + "set CONDUCTOR_MACOS_FOREGROUND=1 to drive it with the real pointer")
+        return false
     }
+
+    static func isWebContent(_ el: AXUIElement) -> Bool {
+        lineage(el, limit: 80).contains { AX.role($0) == "AXWebArea" }
+    }
+
+    /// Ask a Chromium-based app (AXEnhancedUserInterface) or Electron app
+    /// (AXManualAccessibility) for its full accessibility tree. True if it wasn't on yet.
+    /// Chrome reports an error on the set but applies it, so read it back instead.
+    static func enableFullAccessibility(_ app: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        AXUIElementGetPid(app, &pid)
+        let on: Bool? = AX.attr(app, "AXEnhancedUserInterface")
+        if on == true { return false }
+        if on == nil, !fullAccessibilityPids.insert(pid).inserted { return false }
+        AX.set(app, "AXEnhancedUserInterface", kCFBooleanTrue)
+        AX.set(app, "AXManualAccessibility", kCFBooleanTrue)
+        return true
+    }
+
+    /// Electron can't report AXManualAccessibility back, so remember who was asked.
+    private static var fullAccessibilityPids = Set<pid_t>()
 
     static func rightClick(_ point: CGPoint, in target: Target) throws {
         let hit = try element(at: point, in: target)

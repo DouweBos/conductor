@@ -114,6 +114,11 @@ export class IOSDriver {
     readonly isPhysical = false
   ) {}
 
+  /** Platform name for error messages: MacDriver and tvOS share this client. */
+  protected get driverLabel(): string {
+    return { ios: 'iOS', tvos: 'tvOS', watchos: 'watchOS', macos: 'macOS' }[this.platform];
+  }
+
   /** Reject a simulator-only operation with a message that names the alternative. */
   private unsupportedOnDevice(operation: string, alternative?: string): never {
     throw new Error(
@@ -150,7 +155,7 @@ export class IOSDriver {
       });
 
       req.setTimeout(30000, () => {
-        req.destroy(new Error(`iOS driver request timed out: ${method} ${path}`));
+        req.destroy(new Error(`${this.driverLabel} driver request timed out: ${method} ${path}`));
       });
       req.on('error', reject);
 
@@ -163,7 +168,7 @@ export class IOSDriver {
     const { status, data } = await this.request('POST', `/${path}`, body);
     if (status < 200 || status >= 300) {
       throw new Error(
-        `iOS driver ${path} failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
+        `${this.driverLabel} driver ${path} failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
       );
     }
   }
@@ -172,7 +177,7 @@ export class IOSDriver {
     const { status, data } = await this.request('GET', `/${path}`);
     if (status < 200 || status >= 300) {
       throw new Error(
-        `iOS driver GET ${path} failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
+        `${this.driverLabel} driver GET ${path} failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
       );
     }
     return JSON.parse(data.toString('utf-8')) as T;
@@ -619,7 +624,7 @@ export class IOSDriver {
     });
     if (status < 200 || status >= 300) {
       throw new Error(
-        `iOS driver viewHierarchy failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
+        `${this.driverLabel} driver viewHierarchy failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
       );
     }
     const value = JSON.parse(data.toString('utf-8')) as IOSViewHierarchy;
@@ -644,7 +649,7 @@ export class IOSDriver {
     });
     if (status < 200 || status >= 300) {
       throw new Error(
-        `iOS driver queryElement failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
+        `${this.driverLabel} driver queryElement failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
       );
     }
     return JSON.parse(data.toString('utf-8')) as IOSQueryElementResult;
@@ -653,7 +658,7 @@ export class IOSDriver {
   async screenshot(_opts: { fullPage?: boolean } = {}): Promise<Buffer> {
     const { status, data } = await this.request('GET', '/screenshot');
     if (status < 200 || status >= 300) {
-      throw new Error(`iOS driver screenshot failed (HTTP ${status})`);
+      throw new Error(`${this.driverLabel} driver screenshot failed (HTTP ${status})`);
     }
     return data;
   }
@@ -667,7 +672,7 @@ export class IOSDriver {
     const { status, data } = await this.request('POST', '/runningApp', { appIds });
     if (status < 200 || status >= 300) {
       throw new Error(
-        `iOS driver runningApp failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
+        `${this.driverLabel} driver runningApp failed (HTTP ${status}): ${data.toString('utf-8').slice(0, 200)}`
       );
     }
     const parsed = JSON.parse(data.toString('utf-8')) as { runningAppBundleId?: string };

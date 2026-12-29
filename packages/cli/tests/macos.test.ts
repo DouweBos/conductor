@@ -152,6 +152,15 @@ macos.test('set-viewport rejects web-only flags on macOS', async () => {
   );
 });
 
+macos.test('driver errors name macOS, not iOS', async () => {
+  const fake = await fakeDriver({ touch: [400, { errorMessage: 'nothing to click' }] });
+  try {
+    await rejects(new MacDriver(fake.port).tap(10, 10), /^macOS driver touch failed/, 'tap error');
+  } finally {
+    fake.close();
+  }
+});
+
 macos.test('parses window arguments', async () => {
   const eq = (a: unknown, b: unknown, label: string) =>
     assert(JSON.stringify(a) === JSON.stringify(b), `${label}: ${JSON.stringify(a)}`);
