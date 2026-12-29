@@ -1,5 +1,18 @@
 # @houwert/conductor
 
+## 0.37.0
+
+### Minor Changes
+
+- 6f6b839: macOS background driver: drive a specific browser window and fill in web forms while the user keeps working in another window of the same app.
+  - `window focus <title> | --url <text>` pins a window by its window number without raising it, and every later command fails rather than falling back if it closes. `--window` / `--window-url` on any command drives a window for that one command only, scoped per request, so agents sharing the driver don't move each other's pin.
+  - New `tab list` / `tab focus --url|--title` for Dia, Chrome, Arc, Brave, Edge, Vivaldi and Safari. `open-link` loads the URL in the driven window's current tab in the background (`--in-tab` refuses to fall back to `open`).
+  - Web forms in a background window: text fields get their value set with trusted input events, a native `<select>`, an ARIA combobox or an Angular Material `mat-select` takes `input-text "<option>"` (it opens the listbox and presses the option), listbox options show up in `inspect` as `option` and can be tapped by ref, and switches toggle. Taps carry the resolved element's frame, so popups over other content and windows Chromium mis-orders hit the right element. A tap never lands in another of the app's windows. `press-key` and typing that would go to the app's key window are refused for a different driven window, and a completely covered Chromium window is refused with a hint.
+  - `inspect` on a Mac lists controls with state (on/off, checked, selected, expanded, disabled), DOM ids, `@eN` refs that `tap-on` accepts, and table rows with their cells. It prints the window, page URL and coordinate scale. `copy-text-from` reads field values and the text inside web elements without touching the clipboard. `take-screenshot` prints the pixel scale.
+  - ConductorAX installs at one fixed path (`~/.conductor/macos-ax/ConductorAX.app`), replaced in place with the same Developer ID signature, so Accessibility and Screen Recording grants survive upgrades. The foreground runner is Developer ID signed too, with a stable identifier. Missing-permission errors name the binary and the System Settings pane.
+  - `--platform macos` targets this Mac. `daemon-status` shows which macOS driver is running and its permissions. A command run with the other `CONDUCTOR_MACOS_FOREGROUND` setting switches drivers and says so, and the foreground driver explains what it can't do.
+  - Commands hold a lease on their session: `daemon-stop` (and a driver switch) waits for other processes' commands to finish (`--wait`, `--force`). Stopping, replacing or upgrading ConductorAX only kills the instance on that port or install path, never another conductor's driver.
+
 ## 0.36.1
 
 ### Patch Changes
